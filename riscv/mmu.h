@@ -460,10 +460,12 @@ private:
   template<typename T> inline void implicit_store(reg_t paddr, T value, reg_t addr, bool virt, access_type trap_type)
   {
     const size_t len = sizeof(T);
-    if (!pmp_ok(paddr, len, STORE, PRV_S, false))
-      throw_access_exception(virt, addr, trap_type);
-
     target_endian<T> target_value = to_target(value);
+    if (!pmp_ok(paddr, len, STORE, PRV_S, false)) {
+      sim->mmio_mmu_store_fault(paddr, len, (uint8_t*)&target_value);
+      throw_access_exception(virt, addr, trap_type);
+    }
+
     if (void* host_addr = sim->addr_to_mem(paddr)) {
       memcpy(host_addr, &target_value, len);
     } else if (!mmio_ok(paddr, len, STORE) ||
