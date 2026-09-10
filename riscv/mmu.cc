@@ -584,9 +584,13 @@ reg_t mmu_t::s2xlate(reg_t gva, reg_t gpa, access_type type, access_type trap_ty
   tinst |= ((proc->get_const_xlen() == 64) && (is_for_vs_pt_addr == true)) ? 0x1000 : 0;
   tinst |= ((type == STORE) && (is_for_vs_pt_addr == true)) ? 0x0020 : 0;
 
-  reg_t base = vm.ptbase;
+  reg_t base;
+  int i;
+retry:
+  base = vm.ptbase;
+  i = vm.levels - 1;
   if ((gpa & ~maxgpa) == 0) {
-    for (int i = vm.levels - 1; i >= 0; i--) {
+    for (; i >= 0; i--) {
       int ptshift = i * vm.idxbits;
       int idxbits = (i == (vm.levels - 1)) ? vm.idxbits + vm.widenbits : vm.idxbits;
       reg_t idx = (gpa >> (PGSHIFT + ptshift)) & ((reg_t(1) << idxbits) - 1);
@@ -630,6 +634,14 @@ reg_t mmu_t::s2xlate(reg_t gva, reg_t gpa, access_type type, access_type trap_ty
 
         if ((pte & ad) != ad) {
           if (hade) {
+            reg_t observed_pte;
+            if (pte_update_probe(pte_paddr, pte, pte | ad,
+                                 observed_pte, vm.ptesize) &&
+                observed_pte != pte) {
+              pte_cache_insert(pte_paddr, observed_pte);
+              goto retry;
+            }
+            bool increment_log_index = false;
             if (proc->extension_enabled(EXT_SHDLT) &&
                 (proc->state.hdltctl->read() & 1) &&
                 type == STORE && !(pte & PTE_D)) {
@@ -655,13 +667,15 @@ reg_t mmu_t::s2xlate(reg_t gva, reg_t gpa, access_type type, access_type trap_ty
               else
                 implicit_store<uint32_t>(buffer_addr, entry, gva, virt, trap_type);
 
-              // The entry is intentionally left behind if the following PTE write fails.
-              pte_store(pte_paddr, pte | ad, gva, virt, trap_type, vm.ptesize);
-              proc->state.hdltidx->hardware_increment();
-            } else {
-              // set accessed and possibly dirty bits
-              pte_store(pte_paddr, pte | ad, gva, virt, trap_type, vm.ptesize);
+              increment_log_index = true;
             }
+
+            if (!pte_compare_exchange(pte_paddr, pte, pte | ad,
+                                      gva, virt, trap_type, vm.ptesize))
+              goto retry;
+
+            if (increment_log_index)
+              proc->state.hdltidx->hardware_increment();
           } else {
             // take exception if access or possibly dirty bit is not set.
             break;
@@ -753,8 +767,12 @@ reg_t mmu_t::walk(mem_access_info_t access_info)
   if (masked_msbs != 0 && masked_msbs != mask)
     vm.levels = 0;
 
-  reg_t base = vm.ptbase;
-  for (int i = vm.levels - 1; i >= 0; i--) {
+  reg_t base;
+  int i;
+retry:
+  base = vm.ptbase;
+  i = vm.levels - 1;
+  for (; i >= 0; i--) {
     int ptshift = i * vm.idxbits;
     reg_t idx = (addr >> (PGSHIFT + ptshift)) & ((1 << vm.idxbits) - 1);
 
@@ -835,8 +853,18 @@ reg_t mmu_t::walk(mem_access_info_t access_info)
       // Complete the final second-stage translation before committing the
       // first-stage A/D update.  Hardware can walk both stages concurrently,
       // and exposes the final G-stage update before the VS-stage PTE update.
-      if (update_pte)
-        pte_store(pte_paddr, pte | ad, addr, virt, type, vm.ptesize);
+      if (update_pte) {
+        reg_t observed_pte;
+        if (pte_update_probe(pte_paddr, pte, pte | ad,
+                             observed_pte, vm.ptesize) &&
+            observed_pte != pte) {
+          pte_cache_insert(pte_paddr, observed_pte);
+          goto retry;
+        }
+        if (!pte_compare_exchange(pte_paddr, pte, pte | ad,
+                                  addr, virt, type, vm.ptesize))
+          goto retry;
+      }
 
       return result & ~page_mask;
     }
